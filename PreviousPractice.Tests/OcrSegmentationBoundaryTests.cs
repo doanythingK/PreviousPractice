@@ -530,6 +530,61 @@ public sealed class OcrSegmentationBoundaryTests
     }
 
     [Fact]
+    public void TwoColumnExamWithCenteredBannerAndIndentedLabels_IsReliable()
+    {
+        var candidates = OcrQuestionSegmenter.SplitByHeader(
+            new[]
+            {
+                Page(
+                    1,
+                    Line(1, "제 2 과목", .44, .02, .56, .04),
+                    Line(2, "컴 파일 러 구 성", .40, .05, .60, .08),
+                    Line(3, "16. 다음 번역기들에 대한 설명은?", .05, .14, .44, .18),
+                    Line(4, "7", .24, .22, .27, .25),
+                    Line(5, "17. 다음 중 컴파일러 기법에 대한 설명은?", .05, .42, .44, .46),
+                    Line(6, "① 첫 번째 보기", .08, .50, .42, .54),
+                    Line(7, "18. 촘스키의 분류에 따르면 어디에 속하는가?", .54, .14, .94, .18),
+                    Line(8, "start", .72, .22, .78, .25),
+                    Line(9, "19. 정규표현으로 나타내면?", .54, .42, .94, .46),
+                    Line(10, "① 0*1*0", .58, .50, .90, .54),
+                    Line(11, "- 1 -", .48, .95, .52, .97))
+            },
+            new QuestionNumberRange(16, 19));
+
+        Assert.Equal(new[] { 16, 17, 18, 19 }, candidates.Select(x => x.Index));
+        Assert.All(candidates, candidate => Assert.False(candidate.HasAmbiguousBoundary));
+    }
+
+    [Fact]
+    public void TwoColumnExamWithShortChoiceLinesAndAsymmetricColumnMargins_PreservesBothColumns()
+    {
+        var candidates = OcrQuestionSegmenter.SplitByHeader(
+            new[]
+            {
+                Page(
+                    1,
+                    Line(1, "52. 관계형 모델에서 하나의 행 또는 레코드를 의미하는 용어는?", .04, .10, .47, .14),
+                    Line(2, "① 영역", .06, .16, .16, .19),
+                    Line(3, "② 카디널리티", .06, .20, .20, .23),
+                    Line(4, "③ 투플", .06, .24, .16, .27),
+                    Line(5, "④ 릴레이션", .06, .28, .19, .31),
+                    Line(6, "53. SQL에서 데이터를 조작하기 위한 명령어가 아닌 것은?", .04, .36, .47, .40),
+                    Line(7, "① CREATE문", .06, .42, .20, .45),
+                    Line(8, "② UPDATE문", .06, .46, .20, .49),
+                    Line(9, "③ SELECT문", .06, .50, .20, .53),
+                    Line(10, "④ DELETE문", .06, .54, .20, .57),
+                    Line(11, "61. 보조기억장치로부터 프로그램 코드나 데이터를 동일한 크기의", .55, .10, .96, .14),
+                    Line(12, "① 연속 할당 기법", .57, .16, .74, .19),
+                    Line(13, "62. 형식논리로 사실과 규칙들로 이루어진 문제 도메인 모델을 정의", .55, .36, .96, .40),
+                    Line(14, "① 논리형 프로그래밍 언어", .57, .42, .80, .45))
+            },
+            new QuestionNumberRange(52, 62));
+
+        Assert.Equal(new[] { 52, 53, 61, 62 }, candidates.Select(x => x.Index));
+        Assert.All(candidates, candidate => Assert.False(candidate.HasAmbiguousBoundary));
+    }
+
+    [Fact]
     public void InteriorFullWidthRun_InColumnQuestionIsAmbiguous()
     {
         var candidates = OcrQuestionSegmenter.SplitByHeader(

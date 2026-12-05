@@ -12,6 +12,7 @@ using PreviousPractice.Services;
 using Microsoft.Maui.Storage;
 using Microsoft.Maui.Graphics;
 using Microsoft.Maui.Devices;
+using Microsoft.Maui.ApplicationModel.DataTransfer;
 
 namespace PreviousPractice.ViewModels;
 
@@ -156,6 +157,8 @@ public class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CanStartPractice));
                 OnPropertyChanged(nameof(CanStartWrongPractice));
                 OnPropertyChanged(nameof(CanDeleteCategory));
+                OnPropertyChanged(nameof(CanExportCategory));
+                OnPropertyChanged(nameof(CanImportCategory));
                 OnPropertyChanged(nameof(CanDeleteSourceFile));
                 OnPropertyChanged(nameof(ShowPdfAnalysisProgress));
                 OnPropertyChanged(nameof(ShowPdfAnalysisPanel));
@@ -221,6 +224,8 @@ public class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CanStartPractice));
                 OnPropertyChanged(nameof(CanStartWrongPractice));
                 OnPropertyChanged(nameof(CanDeleteCategory));
+                OnPropertyChanged(nameof(CanExportCategory));
+                OnPropertyChanged(nameof(CanImportCategory));
                 OnPropertyChanged(nameof(CanDeleteSourceFile));
                 UpdateSourceFileActionState();
             }
@@ -483,6 +488,8 @@ public class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CanStartPractice));
                 OnPropertyChanged(nameof(CanStartWrongPractice));
                 OnPropertyChanged(nameof(CanDeleteCategory));
+                OnPropertyChanged(nameof(CanExportCategory));
+                OnPropertyChanged(nameof(CanImportCategory));
                 OnPropertyChanged(nameof(CanDeleteSourceFile));
                 OnPropertyChanged(nameof(CanStopPractice));
                 NotifyAnswerInputValidationState();
@@ -504,6 +511,8 @@ public class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CanStartPractice));
                 OnPropertyChanged(nameof(CanStartWrongPractice));
                 OnPropertyChanged(nameof(CanDeleteCategory));
+                OnPropertyChanged(nameof(CanExportCategory));
+                OnPropertyChanged(nameof(CanImportCategory));
                 OnPropertyChanged(nameof(CanDeleteSourceFile));
                 UpdateSourceFileActionState();
             }
@@ -527,6 +536,8 @@ public class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(HasSelectedCategory));
                 OnPropertyChanged(nameof(CanStartPractice));
                 OnPropertyChanged(nameof(CanDeleteCategory));
+                OnPropertyChanged(nameof(CanExportCategory));
+                OnPropertyChanged(nameof(CanImportCategory));
                 OnPropertyChanged(nameof(CanDeleteSourceFile));
                 OnPropertyChanged(nameof(CanImportAnswerMap));
                 RunBackground(
@@ -640,6 +651,10 @@ public class MainViewModel : ViewModelBase
     public bool HasSelectedCategory => SelectedCategory != null;
 
     public bool CanDeleteCategory => SelectedCategory != null && CanModifyQuestionStructure;
+
+    public bool CanExportCategory => SelectedCategory != null && CanModifyQuestionStructure;
+
+    public bool CanImportCategory => CanModifyQuestionStructure;
 
     public bool CanDeleteSourceFile =>
         SelectedSourceFile != null &&
@@ -864,6 +879,8 @@ public class MainViewModel : ViewModelBase
     public RelayCommand ReloadWrongCommand { get; }
     public RelayCommand<Guid?> RemoveWrongCommand { get; }
     public RelayCommand DeleteCategoryCommand { get; }
+    public RelayCommand ExportCategoryCommand { get; }
+    public RelayCommand ImportCategoryCommand { get; }
     public RelayCommand<SourceFileSummary?> DeleteSourceFileCommand { get; }
     public RelayCommand LoadAnswerFileCommand { get; }
     public RelayCommand LoadSourceFilesFromDirectoryCommand { get; }
@@ -921,6 +938,8 @@ public class MainViewModel : ViewModelBase
             }
         });
         DeleteCategoryCommand = CreateAsyncCommand(DeleteCategoryAsync);
+        ExportCategoryCommand = CreateAsyncCommand(ExportCategoryAsync);
+        ImportCategoryCommand = CreateAsyncCommand(ImportCategoryAsync);
         DeleteSourceFileCommand = CreateAsyncCommand<SourceFileSummary?>(DeleteSourceFileAsync);
         LoadAnswerFileCommand = CreateAsyncCommand(LoadAnswerFileAsync);
         LoadSourceFilesFromDirectoryCommand = CreateAsyncCommand(LoadSourceFilesFromDirectoryAsync);
@@ -3619,6 +3638,186 @@ public class MainViewModel : ViewModelBase
             "삭제");
     }
 
+    private async Task ExportCategoryAsync()
+    {
+        var target = SelectedCategory;
+        if (target == null)
+        {
+            Feedback = "내보낼 카테고리를 먼저 선택해 주세요.";
+            return;
+        }
+
+        if (!CanModifyQuestionStructure)
+        {
+            Feedback = IsPracticeRunning
+                ? "연습 중에는 카테고리를 내보낼 수 없습니다."
+                : "문항 분석 중에는 카테고리를 내보낼 수 없습니다.";
+            return;
+        }
+
+        if (!TryBeginStructuralOperation("다른 문항 구조 변경 작업이 진행 중입니다."))
+        {
+            return;
+        }
+
+        try
+        {
+            var questions = await repository.GetQuestionsAsync(target.Id);
+            if (questions.Count == 0)
+            {
+                Feedback = $"'{target.Name}' 카테고리에 내보낼 문항이 없습니다.";
+                return;
+            }
+
+            var defaultFileName = CategoryPackageService.BuildDefaultPackageFileName(target.Name);
+            string? destinationPath;
+#if WINDOWS
+            destinationPath = await PickWindowsExportPathAsync(defaultFileName);
+            if (string.IsNullOrWhiteSpace(destinationPath))
+            {
+                Feedback = "카테고리 내보내기가 취소되었습니다.";
+                return;
+            }
+#else
+            var exportDirectory = Path.Combine(FileSystem.CacheDirectory, "CategoryExports");
+            Directory.CreateDirectory(exportDirectory);
+            destinationPath = Path.Combine(exportDirectory, defaultFileName);
+#endif
+
+            Feedback = $"'{target.Name}' 카테고리를 내보내는 중입니다...";
+            var exportResult = await CategoryPackageService.ExportCategoryToFileAsync(
+                target,
+                questions,
+                destinationPath);
+
+#if !WINDOWS
+            await Share.Default.RequestAsync(new ShareFileRequest
+            {
+                Title = $"{target.Name} 카테고리 내보내기",
+                File = new ShareFile(exportResult.PackageFilePath)
+            });
+#endif
+
+            var missingNote = exportResult.MissingImageCount > 0
+                ? $" (원본 이미지 누락 {exportResult.MissingImageCount}개)"
+                : string.Empty;
+            Feedback = $"카테고리 '{exportResult.CategoryName}'를 내보냈습니다. " +
+                       $"(파일 {exportResult.SourceFileCount}개, 문항 {exportResult.QuestionCount}개, 이미지 {exportResult.ImageCount}개{missingNote})\n" +
+                       $"저장 위치: {exportResult.PackageFilePath}";
+            AppLog.Info(
+                nameof(MainViewModel),
+                $"카테고리 내보내기 완료 | category={exportResult.CategoryName} | questions={exportResult.QuestionCount} | images={exportResult.ImageCount} | path={exportResult.PackageFilePath}");
+        }
+        catch (Exception ex)
+        {
+            Feedback = $"카테고리를 내보내지 못했습니다: {ex.Message}";
+            AppLog.Error(nameof(MainViewModel), $"카테고리 내보내기 실패 | category={target.Name}", ex);
+        }
+        finally
+        {
+            EndStructuralOperation();
+        }
+    }
+
+#if WINDOWS
+    private static async Task<string?> PickWindowsExportPathAsync(string suggestedFileName)
+    {
+        var window = Application.Current?.Windows.FirstOrDefault();
+        if (window?.Handler?.PlatformView is not Microsoft.UI.Xaml.Window nativeWindow)
+        {
+            var fallbackDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                "PreviousPracticeExports");
+            Directory.CreateDirectory(fallbackDir);
+            return Path.Combine(fallbackDir, suggestedFileName);
+        }
+
+        var picker = new Windows.Storage.Pickers.FileSavePicker
+        {
+            SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
+            SuggestedFileName = Path.GetFileNameWithoutExtension(suggestedFileName)
+        };
+        picker.FileTypeChoices.Add("PreviousPractice 카테고리 패키지 (*.zip)", new List<string> { ".zip" });
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(nativeWindow);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+        var storageFile = await picker.PickSaveFileAsync();
+        return storageFile?.Path;
+    }
+#endif
+
+    private async Task ImportCategoryAsync()
+    {
+        if (!CanModifyQuestionStructure)
+        {
+            Feedback = IsPracticeRunning
+                ? "연습 중에는 카테고리를 불러올 수 없습니다."
+                : "문항 분석 중에는 카테고리를 불러올 수 없습니다.";
+            return;
+        }
+
+        if (!TryBeginStructuralOperation("다른 문항 구조 변경 작업이 진행 중입니다."))
+        {
+            return;
+        }
+
+        try
+        {
+            var options = new PickOptions
+            {
+                PickerTitle = "카테고리 패키지(.zip) 선택",
+                FileTypes = new FilePickerFileType(new Dictionary<DevicePlatform, IEnumerable<string>>
+                {
+                    { DevicePlatform.WinUI, new[] { ".zip" } },
+                    { DevicePlatform.MacCatalyst, new[] { "public.zip-archive" } },
+                    { DevicePlatform.iOS, new[] { "public.zip-archive" } },
+                    { DevicePlatform.Android, new[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" } }
+                })
+            };
+
+            var file = await FilePicker.PickAsync(options);
+            if (file == null)
+            {
+                Feedback = "카테고리 불러오기가 취소되었습니다.";
+                return;
+            }
+
+            Feedback = $"'{file.FileName}'에서 카테고리를 불러오는 중입니다...";
+            var importedImageRoot = Path.Combine(FileSystem.AppDataDirectory, "ImportedCategoryImages");
+            await using var stream = await file.OpenReadAsync();
+            var importResult = await CategoryPackageService.ImportCategoryFromStreamAsync(
+                stream,
+                repository,
+                importedImageRoot,
+                overwriteExistingSourceFiles: true);
+
+            var existingInUi = Categories.FirstOrDefault(x => x.Id == importResult.Category.Id);
+            if (existingInUi == null)
+            {
+                Categories.Add(importResult.Category);
+                existingInUi = importResult.Category;
+            }
+
+            SelectedCategory = existingInUi;
+            await UpdateSelectedCategoryQuestionCountAsync();
+            await ReloadWrongAsync();
+
+            Feedback = $"카테고리 '{importResult.Category.Name}'를 불러왔습니다. " +
+                       $"(파일 {importResult.SourceFileCount}개, 문항 {importResult.QuestionCount}개, 이미지 {importResult.ExtractedImageCount}개)";
+            AppLog.Info(
+                nameof(MainViewModel),
+                $"카테고리 불러오기 완료 | category={importResult.Category.Name} | questions={importResult.QuestionCount} | images={importResult.ExtractedImageCount} | file={file.FileName}");
+        }
+        catch (Exception ex)
+        {
+            Feedback = $"카테고리를 불러오지 못했습니다: {ex.Message}";
+            AppLog.Error(nameof(MainViewModel), "카테고리 불러오기 실패", ex);
+        }
+        finally
+        {
+            EndStructuralOperation();
+        }
+    }
+
     private void ResetSelectedCategorySummary()
     {
         selectedCategoryQuestionCount = 0;
@@ -3762,6 +3961,8 @@ public class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(ProgressDisplay));
         OnPropertyChanged(nameof(HasSelectedCategory));
         OnPropertyChanged(nameof(CanDeleteCategory));
+        OnPropertyChanged(nameof(CanExportCategory));
+        OnPropertyChanged(nameof(CanImportCategory));
         OnPropertyChanged(nameof(CanDeleteSourceFile));
         OnPropertyChanged(nameof(CanStopPractice));
         UpdateSourceFileActionState();
@@ -4164,8 +4365,7 @@ public class MainViewModel : ViewModelBase
                     region.RightRatio > 1d ||
                     region.BottomRatio > 1d ||
                     region.RightRatio <= region.LeftRatio ||
-                    region.BottomRatio <= region.TopRatio ||
-                    !region.HasReliableGeometry)
+                    region.BottomRatio <= region.TopRatio)
                 {
                     issues.Add(new PdfAnalysisStructuralIssueDiagnostics
                     {
@@ -4561,7 +4761,7 @@ public class MainViewModel : ViewModelBase
             TotalWordCount = analysis.TotalWordCount,
             RawCandidateCount = rawCandidates.Length,
             DistinctCandidateCount = candidateIndexes.Length,
-            HasBlockingStructuralIssues = structuralIssues.Length > 0,
+            HasBlockingStructuralIssues = structuralIssues.Any(IsBlockingStructuralIssue),
             HasExpectedQuestionMismatch = hasExpectedQuestionMismatch,
             CandidateIndexes = candidateIndexes,
             MissingIndexes = missingIndexes,
@@ -4603,6 +4803,17 @@ public class MainViewModel : ViewModelBase
                 })
                 .ToArray()
         };
+    }
+
+    private static bool IsBlockingStructuralIssue(PdfAnalysisStructuralIssueDiagnostics issue)
+    {
+        return issue.Code is
+            "duplicate-page-index" or
+            "duplicate-index" or
+            "missing-image-region" or
+            "invalid-image-region" or
+            "missing-page-image" or
+            "invalid-span";
     }
 
     private static string[] BuildLeadingLines(OcrPageResult page)

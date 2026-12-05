@@ -18,7 +18,7 @@ public static class OcrQuestionSegmenter
     private const double QuestionRegionPaddingRatio = 0.015d;
     // OCR이 페이지를 한 줄로 뭉개는 경우, " 1. ", " 2) " 같은 번호 앞에 강제로 줄바꿈을 삽입한다.
     private static readonly Regex SyntheticQuestionBreakRegex = new(
-        @"(?<prefix>^|\s)(?<header>(?:[1-9]|[1-9]\d)\s*[.)•·])(?=\s)",
+        @"(?<prefix>^|\s)(?<!(?:문제|문항|제|[Qq])\s)(?<header>(?:[1-9]|[1-9]\d)\s*[.)•·])(?=\s)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex QuestionRangeRegex = new(
         @"(?<!\d)[\[<(（【〔［]?\s*(?<start>\d{1,3})\s*[-~〜]\s*(?<end>\d{1,3})\s*[\]>)）】〕］]?(?!\d)",
@@ -285,13 +285,27 @@ public static class OcrQuestionSegmenter
             .Where(double.IsFinite)
             .OrderBy(x => x)
             .ToArray();
-        var dominantLeft = reliableLeftOffsets.Length == 0
+        var globalDominantLeft = reliableLeftOffsets.Length == 0
             ? (double?)null
             : reliableLeftOffsets[Math.Min(reliableLeftOffsets.Length - 1, reliableLeftOffsets.Length / 10)];
+        var dominantLeftByColumn = hypotheses
+            .Where(x => x.HasReliableGeometry && !x.IsBare && double.IsFinite(x.RelativeLeft))
+            .GroupBy(x => (x.PageIndex, lines[x.Position].ColumnIndex))
+            .ToDictionary(
+                group => group.Key,
+                group =>
+                {
+                    var ordered = group.Select(x => x.RelativeLeft).OrderBy(x => x).ToArray();
+                    return ordered[Math.Min(ordered.Length - 1, ordered.Length / 10)];
+                });
 
         for (var index = 0; index < hypotheses.Count; index++)
         {
             var hypothesis = hypotheses[index];
+            var columnKey = (hypothesis.PageIndex, lines[hypothesis.Position].ColumnIndex);
+            var dominantLeft = dominantLeftByColumn.TryGetValue(columnKey, out var columnDominantLeft)
+                ? columnDominantLeft
+                : globalDominantLeft;
             var isLikelyChoice = dominantLeft.HasValue &&
                                  hypothesis.HasReliableGeometry &&
                                  !hypothesis.HasExplicitPrefix &&
@@ -359,7 +373,7 @@ public static class OcrQuestionSegmenter
             ? lines[position + 1].Text
             : null;
 
-        if (kind == HeaderKind.Numeric && NumericQuantitySuffixRegex.IsMatch(suffix))
+        if (kind == HeaderKind.Numeric && isBare && NumericQuantitySuffixRegex.IsMatch(suffix))
         {
             return false;
         }
@@ -856,9 +870,18 @@ public static class OcrQuestionSegmenter
         score += previous.Kind == current.Kind
             ? 35
             : current.HasStrongQuestionEvidence ? -25 : -240;
-        score += Math.Abs(previous.RelativeLeft - current.RelativeLeft) <= HeaderAlignmentTolerance
-            ? 30
-            : -60;
+        var sameColumn = previous.PageIndex == current.PageIndex &&
+                         lines[previous.Position].ColumnIndex == lines[current.Position].ColumnIndex;
+        if (sameColumn)
+        {
+            score += Math.Abs(previous.RelativeLeft - current.RelativeLeft) <= HeaderAlignmentTolerance
+                ? 30
+                : -60;
+        }
+        else
+        {
+            score += !current.IsLikelyChoice ? 15 : -60;
+        }
         score += Math.Min(55, Math.Max(0, current.Position - previous.Position - 1) * 11);
         if (previous.PageIndex == current.PageIndex &&
             previous.LineInPage == current.LineInPage)
@@ -1354,7 +1377,10 @@ public static class OcrQuestionSegmenter
                 .Take(Math.Max(0, endPositionExclusive - marker.Position - 1))
                 .ToArray();
             var hasInteriorFullWidthRun = startLine.ColumnIndex >= 0 &&
-                                          bodyLines.Any(x => x.ColumnIndex < 0);
+                                          bodyLines.Any(x =>
+                                              x.ColumnIndex < 0 &&
+                                              x.TopRatio < 0.90d &&
+                                              x.BottomRatio > 0.10d);
             var laterMarkerPositions = orderedMarkers
                 .Skip(index + 1)
                 .Select(x => x.Position)
@@ -2225,18 +2251,24 @@ public static class OcrQuestionSegmenter
         var rightLines = reliable
             .Where(x => GetHorizontalMidpoint(x.Left, x.Right) >= RightColumnMidpointThreshold)
             .ToArray();
-        var middleNarrowLines = reliable.Count(x =>
+        var strongHeaders = reliable
+            .Where(x => LooksLikeStrongLayoutHeader(x.Text))
+            .ToArray();
+        var firstHeaderTop = strongHeaders.Length > 0
+            ? strongHeaders.Min(x => x.Top)
+            : 0d;
+        var horizontalOriginClusterCount = CountHorizontalOriginClusters(
+            strongHeaders
+                .Where(x => x.Right - x.Left < 0.48d)
+                .Select(x => (x.Left, Width: x.Right - x.Left)));
+        var hasMiddleStrongHeader = strongHeaders.Any(x =>
             GetHorizontalMidpoint(x.Left, x.Right) > LeftColumnMidpointThreshold &&
             GetHorizontalMidpoint(x.Left, x.Right) < RightColumnMidpointThreshold &&
             x.Right - x.Left < 0.45d);
-        var horizontalOriginClusterCount = CountHorizontalOriginClusters(
-            reliable
-                .Where(x => x.Right - x.Left < 0.48d)
-                .Select(x => (x.Left, Width: x.Right - x.Left)));
         var hasThreeColumnShape = horizontalOriginClusterCount >= 3 ||
                                   (leftLines.Length > 0 &&
                                    rightLines.Length > 0 &&
-                                   middleNarrowLines > 0);
+                                   hasMiddleStrongHeader);
         var isSparseHeaderPair = leftLines.Length == 1 &&
                                  rightLines.Length == 1 &&
                                  TryReadHeaderIndexForOrdering(leftLines[0].Text, out var leftHeaderIndex) &&
@@ -2261,11 +2293,31 @@ public static class OcrQuestionSegmenter
             return PageLayout.SingleColumn;
         }
 
-        var leftRightEdge = leftLines.Select(x => x.Right).OrderBy(x => x).ElementAt(leftLines.Length / 2);
-        var rightLeftEdge = rightLines.Select(x => x.Left).OrderBy(x => x).ElementAt(rightLines.Length / 2);
-        var gutter = rightLeftEdge > leftRightEdge
-            ? (leftRightEdge + rightLeftEdge) / 2d
-            : 0.5d;
+        var orderedLeftRights = leftLines.Select(x => x.Right).OrderBy(x => x).ToArray();
+        var orderedRightLefts = rightLines.Select(x => x.Left).OrderBy(x => x).ToArray();
+        var leftRightEdge = orderedLeftRights[Math.Min(
+            orderedLeftRights.Length - 1,
+            (int)Math.Round((orderedLeftRights.Length - 1) * 0.90d))];
+        var rightLeftEdge = orderedRightLefts[Math.Min(
+            orderedRightLefts.Length - 1,
+            orderedRightLefts.Length / 10)];
+        var gutter = Math.Clamp(
+            rightLeftEdge > leftRightEdge
+                ? (leftRightEdge + rightLeftEdge) / 2d
+                : 0.5d,
+            0.40d,
+            0.60d);
+        var middleBodyLines = reliable.Count(x =>
+            GetHorizontalMidpoint(x.Left, x.Right) > LeftColumnMidpointThreshold &&
+            GetHorizontalMidpoint(x.Left, x.Right) < RightColumnMidpointThreshold &&
+            x.Right - x.Left < 0.45d &&
+            x.Top >= firstHeaderTop - 0.01d &&
+            x.Left < gutter &&
+            x.Right > gutter &&
+            leftLines.Any(left => Math.Abs((left.Top + left.Bottom) / 2d - (x.Top + x.Bottom) / 2d) <= 0.025d) &&
+            rightLines.Any(right => Math.Abs((right.Top + right.Bottom) / 2d - (x.Top + x.Bottom) / 2d) <= 0.025d));
+        var minThirdColumnBodyLines = Math.Max(2, (int)(Math.Min(leftLines.Length, rightLines.Length) * 0.15d));
+        var hasMiddleThirdColumn = hasMiddleStrongHeader || middleBodyLines >= minThirdColumnBodyLines;
         var leftHasStrongHeader = leftLines.Any(x => LooksLikeStrongLayoutHeader(x.Text));
         var rightHasStrongHeader = rightLines.Any(x => LooksLikeStrongLayoutHeader(x.Text));
         var requiredAlignedPairs = Math.Min(2, Math.Min(leftLines.Length, rightLines.Length));
@@ -2278,11 +2330,11 @@ public static class OcrQuestionSegmenter
         var hasReliableStructure = leftHasStrongHeader &&
                                    rightHasStrongHeader &&
                                    horizontalOriginClusterCount <= 2 &&
-                                   middleNarrowLines == 0 &&
+                                   !hasMiddleThirdColumn &&
                                    hasPersistentVerticalPairing;
         return new PageLayout(
             true,
-            Math.Clamp(gutter, 0.40d, 0.60d),
+            gutter,
             HasReliableStructure: hasReliableStructure);
     }
 

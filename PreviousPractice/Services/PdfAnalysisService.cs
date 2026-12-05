@@ -478,6 +478,32 @@ public sealed class PdfAnalysisService : IPdfAnalysisService
 #endif
 
 #if WINDOWS
+    private const double WindowsPdfRenderScale = 3.0d;
+
+    private static PdfPageRenderOptions? BuildWindowsRenderOptions(Windows.Foundation.Size pageSize)
+    {
+        if (pageSize.Width <= 0 || pageSize.Height <= 0)
+        {
+            return null;
+        }
+
+        var maxAllowedDimension = (double)Math.Max(1u, OcrEngine.MaxImageDimension);
+        var maxPageDimension = Math.Max(pageSize.Width, pageSize.Height);
+        var scale = Math.Min(WindowsPdfRenderScale, maxAllowedDimension / maxPageDimension);
+        if (scale <= 0 || !double.IsFinite(scale))
+        {
+            return null;
+        }
+
+        var destinationWidth = (uint)Math.Clamp(Math.Round(pageSize.Width * scale), 1d, maxAllowedDimension);
+        var destinationHeight = (uint)Math.Clamp(Math.Round(pageSize.Height * scale), 1d, maxAllowedDimension);
+        return new PdfPageRenderOptions
+        {
+            DestinationWidth = destinationWidth,
+            DestinationHeight = destinationHeight
+        };
+    }
+
     private static async Task<PdfOcrResult> AnalyzePdfWithWindowsOcrAsync(
         string pdfFilePath,
         IProgress<PdfAnalysisProgress>? progress,
@@ -533,7 +559,15 @@ public sealed class PdfAnalysisService : IPdfAnalysisService
 
                 using var pdfPage = pdfDocument.GetPage(i);
                 using var imageStream = new InMemoryRandomAccessStream();
-                await pdfPage.RenderToStreamAsync(imageStream);
+                var renderOptions = BuildWindowsRenderOptions(pdfPage.Size);
+                if (renderOptions != null)
+                {
+                    await pdfPage.RenderToStreamAsync(imageStream, renderOptions);
+                }
+                else
+                {
+                    await pdfPage.RenderToStreamAsync(imageStream);
+                }
 
                 imageStream.Seek(0);
                 var decoder = await BitmapDecoder.CreateAsync(imageStream);
